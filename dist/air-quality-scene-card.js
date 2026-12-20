@@ -20,13 +20,24 @@
  *   - voc: Sensirion VOC Index (100 = recent running-average baseline).
  *   - nox: Sensirion NOx Index (1 = clean-air baseline, spikes on events).
  * The last three also render a peak and a time-above-baseline tile.
+ * `standard: who` swaps the PM2.5 / PM10 bands for the WHO 2021 guideline and
+ * interim targets.
  *
  * Secondary readings (temperature, humidity, and every sibling pollutant —
- * CO₂, PM1/2.5/10, PM0.3 count, VOC, NOx) are auto-discovered from entities on
- * the same device and shown as chips, or can be set explicitly. The `chips`
- * option chooses between "auto" (all discovered readings) and "minimal"
- * (temperature, humidity and one complementary pollutant), or an explicit list.
+ * CO₂, PM1/2.5/10, PM0.3 count, VOC, NOx, TVOC, formaldehyde, CO) are
+ * auto-discovered from entities on the same device and shown as chips, or can
+ * be set explicitly. The `chips` option chooses between "auto" (all discovered
+ * readings) and "minimal" (temperature, humidity and one complementary
+ * pollutant), or an explicit list.
+ *
+ * Contributors: square layout, the WHO scale, the extra gas readings and the
+ * re-render-on-config-change fix are adapted from @djrm05's fork; per-bar time
+ * windows in tooltips, edge-aware tooltip placement, guidance in the detail
+ * view and the node:test harness are adapted from @JeremyRitchie's
+ * air-quality-guidance-card. Thank you both.
  */
+
+const CARD_VERSION = "1.4.0";
 
 const PM25_CATEGORIES = [
   { max: 9.0, key: "good", label: "Good", color: "#43a047", sky: ["#dcf3dd", "#f2faf0"], ground: "#66bb6a", mood: "happy" },
@@ -74,6 +85,33 @@ const NOX_CATEGORIES = [
   { max: 300, key: "usg", label: "Elevated", color: "#ef6c00", sky: ["#fde5cc", "#fdf6ef"], ground: "#e09a52", mood: "meh" },
   { max: Infinity, key: "unhealthy", label: "High", color: "#e53935", sky: ["#fbdad8", "#fdf1f0"], ground: "#d96a63", mood: "sad" },
 ];
+
+// WHO 2021 global air quality guidelines: the 24-hour guideline level and the
+// four interim targets (IT-4 → IT-1) as six bands on the PM2.5 palette.
+// Adapted from @djrm05's fork. These are 24 h means; the card compares the
+// current reading, so read them as a screening cue rather than an exceedance.
+const WHO_LABELS = [
+  "Within WHO guideline", "Interim target 4", "Interim target 3",
+  "Interim target 2", "Interim target 1", "Above all targets",
+];
+const whoScale = (maxes) =>
+  maxes.map((max, i) => ({ ...PM25_CATEGORIES[i], max, label: WHO_LABELS[i] }));
+const WHO_SCALES = {
+  pm25: {
+    who: true,
+    categories: whoScale([15, 25, 37.5, 50, 75, Infinity]),
+    chartFloor: 25,
+    attribution:
+      "Categories follow the WHO 2021 PM2.5 24-hour guideline (15 µg/m³) and interim targets. History recorded by Home Assistant's long-term statistics.",
+  },
+  pm10: {
+    who: true,
+    categories: whoScale([45, 50, 75, 100, 150, Infinity]),
+    chartFloor: 50,
+    attribution:
+      "Categories follow the WHO 2021 PM10 24-hour guideline (45 µg/m³) and interim targets. History recorded by Home Assistant's long-term statistics.",
+  },
+};
 
 const WHO_ANNUAL_PM25 = 5.0; // µg/m³, WHO 2021 annual guideline
 const UG_PER_CIGARETTE_DAY = 22; // Berkeley Earth: 22 µg/m³ over 24 h ≈ 1 cigarette
@@ -149,12 +187,64 @@ const METRICS = {
   },
 };
 
+// Short, practical guidance per headline metric and category, shown in the
+// detail view. The idea comes from @JeremyRitchie's guidance card; the wording
+// is general advice, not a health rating.
+const ADVICE = {
+  pm25: {
+    good: "Particle levels are low. Nothing to do.",
+    moderate: "Fine for most people. If you're unusually sensitive, go easy on heavy exertion.",
+    usg: "Sensitive groups should limit exertion. Run an air purifier; keep windows shut if the source is outside.",
+    unhealthy: "Run an air purifier on high and close windows if the smoke or smog is outside. Find the source if it's indoors.",
+    very_unhealthy: "Stay inside with windows shut and purifiers running. Wear a P2/N95 mask if you must go out.",
+    hazardous: "Avoid exposure: windows shut, purifiers on high, P2/N95 mask outdoors.",
+  },
+  pm10: {
+    good: "Coarse particle levels are low. Nothing to do.",
+    moderate: "Fine for most people. Dust, pollen or cooking can push this up briefly.",
+    usg: "Sensitive groups should limit exertion. Close windows if it's dusty outside; a purifier helps.",
+    unhealthy: "Run an air purifier and keep windows shut. Check for indoor sources like sanding or sweeping.",
+    very_unhealthy: "Stay inside with windows shut and purifiers running.",
+    hazardous: "Avoid exposure: windows shut, purifiers on high, P2/N95 mask outdoors.",
+  },
+  co2: {
+    good: "Ventilation is keeping up.",
+    moderate: "Fine for now. If the room stays occupied, crack a window.",
+    usg: "Getting stuffy. Open a window or turn on ventilation.",
+    unhealthy: "Ventilate now. CO₂ this high usually means drowsiness and poor focus.",
+    very_unhealthy: "Ventilate straight away and leave the door open. The room is badly under-ventilated.",
+    hazardous: "Air the room out immediately and check for a ventilation fault.",
+  },
+  voc: {
+    good: "Volatile compounds are at or below this room's usual level.",
+    moderate: "A little above usual, typical of cooking, cleaning or people in the room.",
+    usg: "Something is off-gassing. Ventilate and look for the source (cleaners, paint, cooking).",
+    unhealthy: "Strong VOC event. Ventilate well and remove the source if you can.",
+    very_unhealthy: "Very strong VOC event. Ventilate and leave the room if you notice smells or irritation.",
+  },
+  nox: {
+    good: "No combustion events detected.",
+    moderate: "A small combustion event: gas cooking, a candle or nearby traffic.",
+    usg: "Combustion gases are up. Use the range hood or open a window.",
+    unhealthy: "Strong combustion event. Ventilate now and check gas appliances.",
+  },
+};
+
+const VOC_CONC_DC = ["volatile_organic_compounds", "volatile_organic_compounds_parts"];
+// Gas readings come in ppb / µg/m³ (whole numbers) from some devices and mg/m³
+// (small decimals) from others, so precision follows the unit.
+const unitDigits = (st) => (/mg/i.test(st?.attributes?.unit_of_measurement ?? "") ? 3 : 0);
+const batteryIcon = (v) => {
+  const n = Math.max(0, Math.min(100, Math.round(v / 10) * 10));
+  return n === 100 ? "mdi:battery" : n === 0 ? "mdi:battery-outline" : `mdi:battery-${n}`;
+};
+
 // Every secondary reading the card can discover on the same device and show as
 // a chip. `dc` is the Home Assistant device_class when the platform sets one;
-// `idRe` matches the entity_id for readings that carry none (VOC/NOx indices
-// and the PM0.3 particle count). Explicit config overrides win over discovery.
-// Each reading gets a distinct icon so the chips are legible at a glance even
-// when several are shown together (three PM sizes, two Sensirion indices).
+// `idRe` matches the entity_id for readings that carry none (VOC/NOx indices,
+// the PM0.3 particle count, formaldehyde). Explicit config overrides win over
+// discovery. Each reading gets a distinct icon so the chips are legible at a
+// glance even when several are shown together.
 const READINGS = {
   temperature: { dc: "temperature", icon: "mdi:thermometer", unit: "°", digits: 0 },
   humidity: { dc: "humidity", icon: "mdi:water-percent", unit: "%", digits: 0 },
@@ -162,13 +252,18 @@ const READINGS = {
   pm25: { dc: "pm25", icon: "mdi:blur", unit: "", digits: 1 },
   pm1: { dc: "pm1", icon: "mdi:blur-radial", unit: "", digits: 0 },
   pm10: { dc: "pm10", icon: "mdi:dots-grid", unit: "", digits: 0 },
-  pm03: { icon: "mdi:grain", unit: "", digits: 0, idRe: /_pm_?0_?3$/i },
-  voc: { icon: "mdi:scent", unit: "", digits: 0, idRe: /_[tv]?voc(_index)?$/i },
+  pm03: { icon: "mdi:grain", unit: "", digits: 0, idRe: /_pm_?0_?3(_count)?$/i },
+  // The Sensirion index. An entity with a VOC *concentration* device_class is TVOC.
+  voc: { icon: "mdi:scent", unit: "", digits: 0, idRe: /_[tv]?voc(_index)?$/i, notDc: VOC_CONC_DC },
   nox: { icon: "mdi:smog", unit: "", digits: 0, idRe: /_nox(_index)?$/i },
+  tvoc: { dc: VOC_CONC_DC, icon: "mdi:air-filter", unit: "", digits: 0, digitsFor: unitDigits },
+  hcho: { icon: "mdi:flask-outline", unit: "", digits: 0, digitsFor: unitDigits, idRe: /_(formaldehyde|hcho)$/i },
+  co: { dc: "carbon_monoxide", icon: "mdi:molecule-co", unit: "", digits: 1, idRe: /_(co|carbon_monoxide)$/i },
+  battery: { dc: "battery", icon: "mdi:battery", iconFn: batteryIcon, unit: "%", digits: 0, noChart: true, noAuto: true },
 };
 
-// Order chips appear in when `chips: auto`.
-const CHIP_ORDER = ["temperature", "humidity", "co2", "pm25", "pm1", "pm10", "pm03", "voc", "nox"];
+// Order chips appear in when `chips: auto` (battery only when listed explicitly).
+const CHIP_ORDER = ["temperature", "humidity", "co2", "pm25", "pm1", "pm10", "pm03", "voc", "nox", "tvoc", "hcho", "co", "battery"];
 
 // Friendly labels for the editor's reading pickers / tick list.
 const READING_LABELS = {
@@ -181,12 +276,17 @@ const READING_LABELS = {
   pm03: "PM0.3",
   voc: "VOC index",
   nox: "NOx index",
+  tvoc: "TVOC",
+  hcho: "Formaldehyde",
+  co: "Carbon monoxide",
+  battery: "Battery",
 };
 
-const CARD_VERSION = "1.3.1";
+const VIEWS = ["scene", "square"];
+const STANDARDS = ["epa", "who"];
 
 const fmt = (v, digits = 1) =>
-  v == null || Number.isNaN(v) ? "–" : Number(v).toFixed(digits).replace(/\.0$/, "");
+  v == null || Number.isNaN(v) ? "–" : Number(v).toFixed(digits).replace(/\.0+$/, "");
 
 /** Escape a value for interpolation into markup. Entity friendly_name and the
  *  card's own `name` option are freeform user text, so anything that reaches an
@@ -196,6 +296,31 @@ const esc = (s) =>
     /[&<>"']/g,
     (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]
   );
+
+const finite = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+const startOf = (row) => (typeof row.start === "number" ? row.start : Date.parse(row.start));
+
+/** Infer a headline metric key from an entity's device_class, or entity_id for
+ *  the unitless indices (which carry no device_class). Falls back to pm25. */
+const detectMetricKey = (hass, entityId) => {
+  const dc = hass?.states?.[entityId]?.attributes?.device_class;
+  const byDc = { carbon_dioxide: "co2", pm25: "pm25", pm10: "pm10" }[dc];
+  if (byDc) return byDc;
+  for (const key of ["voc", "nox"]) {
+    if (METRICS[key].idRe.test(entityId ?? "")) return key;
+  }
+  return "pm25";
+};
+
+/** Which reading key (if any) a sibling entity provides. */
+const readingKeyFor = (entityId, dc) => {
+  for (const [key, r] of Object.entries(READINGS)) {
+    const dcs = r.dc == null ? [] : [].concat(r.dc);
+    if (dc && dcs.includes(dc)) return key;
+    if (r.idRe?.test(entityId) && !(r.notDc && r.notDc.includes(dc))) return key;
+  }
+  return null;
+};
 
 class AirQualitySceneCard extends HTMLElement {
   static getStubConfig(hass) {
@@ -212,46 +337,48 @@ class AirQualitySceneCard extends HTMLElement {
   }
 
   setConfig(config) {
-    if (!config?.entity) {
-      throw new Error("air-quality-scene-card: 'entity' (a PM2.5 or CO₂ sensor) is required");
-    }
+    const fail = (msg) => {
+      throw new Error(`air-quality-scene-card: ${msg}`);
+    };
+    if (!config?.entity) fail("'entity' (a PM2.5 or CO₂ sensor) is required");
     if (config.metric && !METRICS[config.metric]) {
-      throw new Error(
-        "air-quality-scene-card: 'metric' must be one of: " + Object.keys(METRICS).join(", ")
-      );
+      fail("'metric' must be one of: " + Object.keys(METRICS).join(", "));
     }
-    if (
-      config.chips != null &&
-      config.chips !== "auto" &&
-      config.chips !== "minimal" &&
-      !Array.isArray(config.chips)
-    ) {
-      throw new Error(
-        "air-quality-scene-card: 'chips' must be 'auto', 'minimal', or a list of reading keys"
-      );
+    if (config.chips != null && config.chips !== "auto" && config.chips !== "minimal" && !Array.isArray(config.chips)) {
+      fail("'chips' must be 'auto', 'minimal', or a list of reading keys");
     }
+    if (config.view != null && !VIEWS.includes(config.view)) fail("'view' must be 'scene' or 'square'");
+    if (config.standard != null && !STANDARDS.includes(config.standard)) fail("'standard' must be 'epa' or 'who'");
+
+    if (this._dialog?.open) this._closeOverlay();
     this._config = config;
     this._statsCacheAt = 0;
+    this._stats = null;
+    this._secStats = null;
+    // Reset render state so a config change always repaints, even when no
+    // sensor has changed since the last hass assignment (the editor preview).
+    // Fix from @djrm05's fork.
+    this._fingerprint = undefined;
+    this._related = null;
     if (this.shadowRoot) this.shadowRoot.innerHTML = "";
     this._built = false;
+    if (this._hass) this.hass = this._hass;
   }
 
-  /** The active metric: explicit config, else inferred from the entity, else pm25. */
+  /** The active metric: explicit config, else inferred from the entity — with
+   *  the WHO scale swapped in when `standard: who` and one exists. */
   _metric() {
-    if (this._config.metric) return METRICS[this._config.metric];
-    return this._metricForEntity(this._config.entity);
+    const key = this._config.metric || detectMetricKey(this._hass, this._config.entity);
+    return this._withStandard(METRICS[key]);
   }
 
-  /** Infer a headline metric from an entity's device_class, or entity_id for
-   * the unitless indices (which carry no device_class). Falls back to pm25. */
-  _metricForEntity(entityId) {
-    const dc = this._hass?.states[entityId]?.attributes?.device_class;
-    const byDc = { carbon_dioxide: "co2", pm25: "pm25", pm10: "pm10" }[dc];
-    if (byDc) return METRICS[byDc];
-    for (const key of ["voc", "nox"]) {
-      if (METRICS[key].idRe?.test(entityId)) return METRICS[key];
-    }
-    return METRICS.pm25;
+  _withStandard(metric) {
+    const who = this._config.standard === "who" && WHO_SCALES[metric.key];
+    return who ? { ...metric, ...who } : metric;
+  }
+
+  _view() {
+    return this._config.view ?? "scene";
   }
 
   _categoryFor(value) {
@@ -269,7 +396,7 @@ class AirQualitySceneCard extends HTMLElement {
    *  (PM1 borrows the PM2.5 scale as a reasonable stand-in). */
   _readingMetric(key) {
     const headline = { co2: "co2", pm25: "pm25", pm10: "pm10", voc: "voc", nox: "nox" }[key];
-    if (headline) return METRICS[headline];
+    if (headline) return this._withStandard(METRICS[headline]);
     const st = this._related?.[key] && this._hass.states[this._related[key]];
     const unit = esc(st?.attributes?.unit_of_measurement ?? READINGS[key]?.unit ?? "");
     const base = {
@@ -277,7 +404,10 @@ class AirQualitySceneCard extends HTMLElement {
       pm03: { labelHtml: "PM<sub>0.3</sub>", short: "PM0.3", decimals: 0, chartFloor: 0, color: "#5c6bc0" },
       temperature: { labelHtml: "Temperature", short: "Temperature", decimals: 1, chartFloor: 0, color: "#ff8f00" },
       humidity: { labelHtml: "Humidity", short: "Humidity", decimals: 0, chartFloor: 100, color: "#29b6f6" },
-    }[key] ?? { labelHtml: key, short: key, decimals: 0, chartFloor: 0, color: "#607d8b" };
+      tvoc: { labelHtml: "TVOC", short: "TVOC", decimals: unitDigits(st), chartFloor: 0, color: "#8d6e63" },
+      hcho: { labelHtml: "Formaldehyde", short: "Formaldehyde", decimals: unitDigits(st), chartFloor: 0, color: "#7e57c2" },
+      co: { labelHtml: "CO", short: "CO", decimals: 1, chartFloor: 0, color: "#546e7a" },
+    }[key] ?? { labelHtml: esc(key), short: esc(key), decimals: 0, chartFloor: 0, color: "#607d8b" };
     return {
       ...base,
       unit,
@@ -295,23 +425,26 @@ class AirQualitySceneCard extends HTMLElement {
     const chips = this._config.chips ?? "auto";
     if (Array.isArray(chips)) return chips.filter((k) => k !== metric.key);
     if (chips === "minimal") {
-      return ["temperature", "humidity", metric === METRICS.co2 ? "pm25" : "co2"];
+      return ["temperature", "humidity", metric.key === "co2" ? "pm25" : "co2"];
     }
-    return CHIP_ORDER.filter((k) => k !== metric.key);
+    return CHIP_ORDER.filter((k) => k !== metric.key && !READINGS[k].noAuto);
   }
 
   set hass(hass) {
+    // Rediscover siblings when the entity registry changes (it may also still
+    // be loading on the very first render).
+    if (hass.entities !== this._entitiesRef) {
+      this._entitiesRef = hass.entities;
+      this._related = null;
+    }
     this._hass = hass;
+    if (!this._config) return;
     if (!this._built) this._build();
     const state = hass.states[this._config.entity];
     // Re-render when the primary reading changes, or when any discovered chip
     // value changes (they update together on each device poll).
-    const relSig = state
-      ? this._relatedIds(state).map((id) => hass.states[id]?.state).join()
-      : "";
-    const fingerprint = state
-      ? `${state.state}|${state.last_updated}|${relSig}`
-      : "missing";
+    const relSig = state ? this._relatedIds().map((id) => hass.states[id]?.state).join() : "";
+    const fingerprint = state ? `${state.state}|${state.last_updated}|${relSig}` : "missing";
     if (fingerprint !== this._fingerprint) {
       this._fingerprint = fingerprint;
       this._update();
@@ -322,11 +455,28 @@ class AirQualitySceneCard extends HTMLElement {
     return 4;
   }
 
+  /** Sizing for the Sections view grid. */
+  getGridOptions() {
+    return this._view() === "square"
+      ? { columns: 6, rows: 4, min_columns: 4, min_rows: 3 }
+      : { columns: 12, rows: 3, min_columns: 6, min_rows: 3 };
+  }
+
+  connectedCallback() {
+    if (this._config && this._hass && !this._built) this.hass = this._hass;
+  }
+
+  disconnectedCallback() {
+    // A conditional card or a view change can remove us with the sheet open;
+    // don't leave the page scroll-locked behind us.
+    this._closeOverlay();
+  }
+
   /* ------------------------------------------------------------------ */
   /* Entity discovery: find sibling sensors on the same device           */
   /* ------------------------------------------------------------------ */
 
-  _relatedIds(state) {
+  _relatedIds() {
     if (this._related && this._relatedFor === this._config.entity) {
       return Object.values(this._related).filter(Boolean);
     }
@@ -334,21 +484,12 @@ class AirQualitySceneCard extends HTMLElement {
     const related = { primary: this._config.entity };
     const reg = hass.entities?.[this._config.entity];
     if (reg?.device_id && hass.entities) {
-      const siblings = Object.values(hass.entities).filter(
-        (e) => e.device_id === reg.device_id
-      );
-      for (const sib of siblings) {
-        if (sib.entity_id === this._config.entity) continue;
+      for (const sib of Object.values(hass.entities)) {
+        if (sib.device_id !== reg.device_id || sib.entity_id === this._config.entity) continue;
         const st = hass.states[sib.entity_id];
         if (!st) continue;
-        const dc = st.attributes?.device_class;
-        for (const [key, r] of Object.entries(READINGS)) {
-          if (related[key]) continue;
-          if ((r.dc && dc === r.dc) || (r.idRe && r.idRe.test(sib.entity_id))) {
-            related[key] = sib.entity_id;
-            break;
-          }
-        }
+        const key = readingKeyFor(sib.entity_id, st.attributes?.device_class);
+        if (key && !related[key]) related[key] = sib.entity_id;
       }
     }
     // Explicit overrides from config always win over discovery.
@@ -364,15 +505,20 @@ class AirQualitySceneCard extends HTMLElement {
   /* DOM                                                                  */
   /* ------------------------------------------------------------------ */
 
+  _tapAction() {
+    return this._config.tap_action?.action ?? "details";
+  }
+
   _build() {
     this._built = true;
     const root = this.shadowRoot ?? this.attachShadow({ mode: "open" });
+    const interactive = this._tapAction() !== "none";
     root.innerHTML = `
       <style>${AirQualitySceneCard.styles}</style>
-      <ha-card>
-        <div class="scene" role="button" tabindex="0" aria-label="Show air quality details">
+      <ha-card data-view="${this._view()}">
+        <div class="scene" ${interactive ? `role="button" tabindex="0" aria-label="Show air quality details"` : ""} data-interactive="${interactive}">
           <div class="sky"></div>
-          <div class="clouds">
+          <div class="clouds" aria-hidden="true">
             <div class="cloud c1"></div><div class="cloud c2"></div><div class="cloud c3"></div>
           </div>
           <svg class="hills" viewBox="0 0 400 90" preserveAspectRatio="none" aria-hidden="true">
@@ -385,7 +531,7 @@ class AirQualitySceneCard extends HTMLElement {
               <div class="name"></div>
               <div class="category"></div>
             </div>
-            <div class="mascot-badge"><svg class="mascot" viewBox="0 0 80 80"></svg></div>
+            <div class="mascot-badge"><svg class="mascot" viewBox="0 0 80 80" aria-hidden="true"></svg></div>
           </div>
           <div class="strip">
             <div class="pm"><span class="pm-label"></span> <b class="pm-value"></b> <span class="pm-unit"></span></div>
@@ -393,17 +539,21 @@ class AirQualitySceneCard extends HTMLElement {
           </div>
         </div>
       </ha-card>
-      <div class="overlay" hidden></div>
-      <div class="tooltip" hidden></div>
+      <dialog class="sheet" aria-labelledby="sheet-name">
+        <div class="sheet-body"></div>
+        <div class="tooltip" role="tooltip" hidden></div>
+      </dialog>
     `;
     const scene = root.querySelector(".scene");
-    scene.addEventListener("click", () => this._openOverlay());
-    scene.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" || ev.key === " ") {
-        ev.preventDefault();
-        this._openOverlay();
-      }
-    });
+    if (interactive) {
+      scene.addEventListener("click", () => this._onTap());
+      scene.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          this._onTap();
+        }
+      });
+    }
     const trees = root.querySelector(".trees");
     const treeXs = [26, 52, 196, 318, 352];
     trees.innerHTML = treeXs
@@ -416,6 +566,29 @@ class AirQualitySceneCard extends HTMLElement {
         </g>`
       )
       .join("");
+
+    const dialog = root.querySelector("dialog");
+    this._dialog = dialog;
+    // Backdrop clicks land on the <dialog> itself; content clicks land on .sheet-body.
+    dialog.addEventListener("click", (ev) => {
+      if (ev.target === dialog) this._closeOverlay();
+    });
+    dialog.addEventListener("close", () => this._onClosed());
+    this._wireTooltips(dialog);
+  }
+
+  _onTap() {
+    if (this._tapAction() === "more-info") {
+      this.dispatchEvent(
+        new CustomEvent("hass-more-info", {
+          detail: { entityId: this._config.entity },
+          bubbles: true,
+          composed: true,
+        })
+      );
+      return;
+    }
+    this._openOverlay();
   }
 
   _mascotSvg(mood) {
@@ -424,12 +597,20 @@ class AirQualitySceneCard extends HTMLElement {
       ok: `<path d="M31 49 L49 49" class="mouth"/><circle cx="31" cy="38" r="3.2" class="eye"/><circle cx="49" cy="38" r="3.2" class="eye"/>`,
       meh: `<path d="M31 51 Q40 46 49 51" class="mouth"/><circle cx="31" cy="38" r="3.2" class="eye"/><circle cx="49" cy="38" r="3.2" class="eye"/>`,
       sad: `<path d="M30 52 Q40 44 50 52" class="mouth"/><path d="M26 36 L36 39" class="brow"/><path d="M54 36 L44 39" class="brow"/><circle cx="31" cy="41" r="3" class="eye"/><circle cx="49" cy="41" r="3" class="eye"/>`,
-    }[mood];
+    }[mood] ?? "";
     return `
       <path d="M22 12 h36 a8 8 0 0 1 8 8 v34 a14 14 0 0 1 -14 14 h-24 a14 14 0 0 1 -14 -14 v-34 a8 8 0 0 1 8 -8 Z" class="body"/>
       <path d="M22 12 h36 a8 8 0 0 1 8 8 v6 h-52 v-6 a8 8 0 0 1 8 -8 Z" class="cap"/>
       <circle cx="25" cy="47" r="2.6" class="blush"/><circle cx="55" cy="47" r="2.6" class="blush"/>
       ${face}`;
+  }
+
+  _name(state, metric) {
+    return (
+      this._config.name ||
+      state?.attributes?.friendly_name?.replace(metric.nameSuffix, "") ||
+      this._config.entity
+    );
   }
 
   _update() {
@@ -439,24 +620,21 @@ class AirQualitySceneCard extends HTMLElement {
     const scene = root.querySelector(".scene");
     const metric = this._metric();
 
-    const name =
-      this._config.name ||
-      state?.attributes?.friendly_name?.replace(metric.nameSuffix, "") ||
-      this._config.entity;
-    root.querySelector(".name").textContent = name;
+    root.querySelector(".name").textContent = this._name(state, metric);
     root.querySelector(".pm-label").innerHTML = metric.labelHtml;
     root.querySelector(".pm-unit").textContent = metric.unit;
 
-    if (!state || state.state === "unavailable" || state.state === "unknown") {
+    const value = state ? Number(state.state) : NaN;
+    if (!state || state.state === "unavailable" || state.state === "unknown" || Number.isNaN(value)) {
       scene.dataset.category = "offline";
       root.querySelector(".category").textContent = "Offline";
       root.querySelector(".pm-value").textContent = "–";
       root.querySelector(".mascot").innerHTML = this._mascotSvg("ok");
       root.querySelector(".chips").innerHTML = "";
+      if (this._dialog?.open) this._renderOverlay();
       return;
     }
 
-    const value = Number(state.state);
     const cat = this._categoryFor(value);
     scene.dataset.category = cat.key;
     scene.style.setProperty("--cat-color", cat.color);
@@ -467,17 +645,20 @@ class AirQualitySceneCard extends HTMLElement {
     root.querySelector(".pm-value").textContent = fmt(value, metric.decimals);
     root.querySelector(".mascot").innerHTML = this._mascotSvg(cat.mood);
 
-    this._relatedIds(state);
+    this._relatedIds();
     root.querySelector(".chips").innerHTML = this._chipKeys(metric)
       .map((key) => {
         const r = READINGS[key];
         const st = r && this._related[key] && hass.states[this._related[key]];
-        if (!st || isNaN(Number(st.state))) return "";
-        return `<span class="chip"><ha-icon icon="${r.icon}"></ha-icon>${fmt(Number(st.state), r.digits)}${r.unit}</span>`;
+        const v = st ? Number(st.state) : NaN;
+        if (!st || st.state === "" || Number.isNaN(v)) return "";
+        const digits = r.digitsFor ? r.digitsFor(st) : r.digits;
+        const icon = r.iconFn ? r.iconFn(v) : r.icon;
+        return `<span class="chip" title="${esc(READING_LABELS[key] ?? key)}"><ha-icon icon="${icon}"></ha-icon>${fmt(v, digits)}${r.unit}</span>`;
       })
       .join("");
 
-    if (!root.querySelector(".overlay").hidden) this._renderOverlay();
+    if (this._dialog?.open) this._renderOverlay();
   }
 
   /* ------------------------------------------------------------------ */
@@ -485,86 +666,91 @@ class AirQualitySceneCard extends HTMLElement {
   /* ------------------------------------------------------------------ */
 
   async _openOverlay() {
-    const overlay = this.shadowRoot.querySelector(".overlay");
-    overlay.hidden = false;
+    const dialog = this._dialog;
+    if (!dialog || dialog.open) return;
+    // showModal() puts the sheet in the top layer: no clipping by transformed
+    // ancestors, background made inert, focus moved in, Escape closes it.
+    dialog.showModal();
+    this._bodyOverflow = document.body.style.getPropertyValue("overflow");
     document.body.style.setProperty("overflow", "hidden");
-    this._escHandler = (ev) => ev.key === "Escape" && this._closeOverlay();
-    window.addEventListener("keydown", this._escHandler);
-    this._renderOverlay();
+    this._renderOverlay(true);
     await this._loadStats();
-    this._renderOverlay();
+    if (dialog.open) this._renderOverlay();
   }
 
   _closeOverlay() {
-    this.shadowRoot.querySelector(".overlay").hidden = true;
-    this.shadowRoot.querySelector(".tooltip").hidden = true;
-    document.body.style.removeProperty("overflow");
-    window.removeEventListener("keydown", this._escHandler);
+    if (this._dialog?.open) this._dialog.close();
+    this._onClosed();
+  }
+
+  _onClosed() {
+    const tip = this.shadowRoot?.querySelector(".tooltip");
+    if (tip) tip.hidden = true;
+    if (this._bodyOverflow !== undefined) {
+      if (this._bodyOverflow) document.body.style.setProperty("overflow", this._bodyOverflow);
+      else document.body.style.removeProperty("overflow");
+      this._bodyOverflow = undefined;
+    }
   }
 
   async _loadStats() {
     if (Date.now() - this._statsCacheAt < 5 * 60 * 1000) return;
+    const token = (this._statsToken = (this._statsToken ?? 0) + 1);
     const hass = this._hass;
     const id = this._config.entity;
     const now = new Date();
     const dayMs = 24 * 3600 * 1000;
     const iso = (d) => new Date(d).toISOString();
 
-    const call = (statId, period, startMs) =>
+    // One request per period, covering every reading at once, instead of one
+    // request per reading.
+    this._relatedIds();
+    const secKeys = Object.keys(this._related).filter(
+      (k) => k !== "primary" && this._related[k] && this._related[k] !== id && !READINGS[k]?.noChart
+    );
+    const secIds = [...new Set(secKeys.map((k) => this._related[k]))];
+    const call = (ids, period, startMs, types) =>
       hass
         .callWS({
           type: "recorder/statistics_during_period",
           start_time: iso(startMs),
           end_time: iso(now),
-          statistic_ids: [statId],
+          statistic_ids: ids,
           period,
-          types: ["mean", "max"],
+          types,
         })
-        .then((r) => r?.[statId] ?? [])
-        .catch(() => []);
+        .then((r) => r ?? {})
+        .catch(() => ({}));
 
-    const [short, hourly, daily] = await Promise.all([
-      call(id, "5minute", now - dayMs),
-      call(id, "hour", now - 10 * dayMs),
-      call(id, "day", now - 30 * dayMs),
+    const [fine, hourly, daily] = await Promise.all([
+      call([id, ...secIds], "5minute", now - dayMs, ["mean", "max"]),
+      call([id], "hour", now - 10 * dayMs, ["mean", "max"]),
+      call([id], "day", now - 30 * dayMs, ["mean"]),
     ]);
-    this._stats = { short, hourly, daily };
-
-    // A 24 h (5-minute) series for every other discovered reading, so the
-    // expanded view can stack a chart per sensor at the bottom.
-    this._relatedIds(hass.states[id]);
-    const secKeys = Object.keys(this._related).filter(
-      (k) => k !== "primary" && this._related[k] && this._related[k] !== id
-    );
-    const secStats = {};
-    await Promise.all(
-      secKeys.map(async (k) => {
-        secStats[k] = { short: await call(this._related[k], "5minute", now - dayMs) };
-      })
-    );
-    this._secStats = secStats;
+    if (token !== this._statsToken || id !== this._config.entity) return; // config changed meanwhile
+    this._stats = { short: fine[id] ?? [], hourly: hourly[id] ?? [], daily: daily[id] ?? [] };
+    this._secStats = Object.fromEntries(secKeys.map((k) => [k, { short: fine[this._related[k]] ?? [] }]));
     this._statsCacheAt = Date.now();
   }
 
-  _renderOverlay() {
-    const overlay = this.shadowRoot.querySelector(".overlay");
+  _renderOverlay(fresh = false) {
+    const body = this.shadowRoot.querySelector(".sheet-body");
+    const scrollTop = fresh ? 0 : body.scrollTop;
     const hass = this._hass;
     const metric = this._metric();
     const state = hass.states[this._config.entity];
-    if (state) this._relatedIds(state);
+    if (state) this._relatedIds();
     // Other discovered readings get their own 24 h chart, stacked below.
     const secKeys = state
-      ? CHIP_ORDER.filter((k) => k !== metric.key && this._related?.[k])
+      ? CHIP_ORDER.filter((k) => k !== metric.key && this._related?.[k] && !READINGS[k].noChart)
       : [];
     const value = state ? Number(state.state) : NaN;
     const cat = Number.isNaN(value) ? null : this._categoryFor(value);
     const stats = this._stats ?? { short: [], hourly: [], daily: [] };
-    const startOf = (row) =>
-      typeof row.start === "number" ? row.start : Date.parse(row.start);
 
     const rowsOfLast = (rows, ms) => {
       const cutoff = Date.now() - ms;
-      return rows.filter((r) => startOf(r) >= cutoff && r.mean != null);
+      return rows.filter((r) => startOf(r) >= cutoff && finite(r.mean) != null);
     };
     const meanOfLast = (rows, ms) => {
       const vals = rowsOfLast(rows, ms);
@@ -575,7 +761,7 @@ class AirQualitySceneCard extends HTMLElement {
     const avg24 = meanOfLast(fine, 24 * 3600e3);
     const avg12 = meanOfLast(fine, 12 * 3600e3);
 
-    const name = esc(this.shadowRoot.querySelector(".name").textContent);
+    const name = esc(this._name(state, metric));
     const tile = (title, value, sub) => `
       <div class="tile">
         <div class="tile-title">${title}</div>
@@ -583,37 +769,19 @@ class AirQualitySceneCard extends HTMLElement {
         <div class="tile-sub">${sub}</div>
       </div>`;
     const pending = (title) => tile(title, "…", "Collecting data — check back soon");
+    const u = metric.unit ? ` ${metric.unit}` : "";
 
     let extraTiles;
-    if (metric === METRICS.co2) {
-      // Peak and time-above-threshold over the last 24 h.
-      const rows24 = rowsOfLast(fine, 24 * 3600e3);
-      const peak24 = rows24.length
-        ? Math.max(...rows24.map((r) => r.max ?? r.mean))
-        : null;
-      const rowMs = stats.short.length ? 5 * 60e3 : 3600e3;
-      const aboveMs = rows24.filter((r) => r.mean > CO2_VENTILATE_PPM).length * rowMs;
-      const aboveH = aboveMs / 3600e3;
-      extraTiles =
-        (peak24 == null
-          ? pending("Peak — last 24 h")
-          : tile(
-              "Peak — last 24 h",
-              `${fmt(peak24, 0)} ppm`,
-              `Highest reading · ${this._categoryFor(peak24).label}`
-            )) +
-        (rows24.length
-          ? tile(
-              `Above ${CO2_VENTILATE_PPM} ppm`,
-              aboveH < 0.1 ? "0 h" : `${fmt(aboveH, 1)} h`,
-              "Time past the ventilate line in the last 24 h"
-            )
-          : pending(`Above ${CO2_VENTILATE_PPM} ppm`));
-    } else if (metric === METRICS.pm25) {
-      const dailyMeans = stats.daily.filter((r) => r.mean != null);
-      const avg30d = dailyMeans.length
-        ? dailyMeans.reduce((a, r) => a + r.mean, 0) / dailyMeans.length
-        : null;
+    const rows24 = rowsOfLast(fine, 24 * 3600e3);
+    const peak24 = rows24.length ? Math.max(...rows24.map((r) => finite(r.max) ?? r.mean)) : null;
+    const rowMs = stats.short.length ? 5 * 60e3 : 3600e3;
+    const peakTile =
+      peak24 == null
+        ? pending("Peak — last 24 h")
+        : tile("Peak — last 24 h", `${fmt(peak24, metric.decimals)}${u}`, `Highest reading · ${this._categoryFor(peak24).label}`);
+    if (metric.key === "pm25") {
+      const dailyMeans = stats.daily.filter((r) => finite(r.mean) != null);
+      const avg30d = dailyMeans.length ? dailyMeans.reduce((a, r) => a + r.mean, 0) / dailyMeans.length : null;
       const cigarettes = dailyMeans.length
         ? dailyMeans.reduce((a, r) => a + r.mean / UG_PER_CIGARETTE_DAY, 0)
         : null;
@@ -633,48 +801,37 @@ class AirQualitySceneCard extends HTMLElement {
               `Equivalent pollution over the last ${dailyMeans.length} day${dailyMeans.length === 1 ? "" : "s"}`
             ));
     } else {
-      // pm10 / voc / nox: peak reading and time spent above the "good" ceiling.
-      const rows24 = rowsOfLast(fine, 24 * 3600e3);
-      const peak24 = rows24.length
-        ? Math.max(...rows24.map((r) => r.max ?? r.mean))
-        : null;
-      const thr = metric.categories[0].max;
-      const rowMs = stats.short.length ? 5 * 60e3 : 3600e3;
+      // co2 / pm10 / voc / nox: peak reading and time spent above a threshold.
+      const isCo2 = metric.key === "co2";
+      const thr = isCo2 ? CO2_VENTILATE_PPM : metric.categories[0].max;
       const aboveH = (rows24.filter((r) => r.mean > thr).length * rowMs) / 3600e3;
-      const u = metric.unit ? ` ${metric.unit}` : "";
-      const above = `Above ${fmt(thr, metric.decimals)}${u}`;
+      const title = `Above ${fmt(thr, metric.decimals)}${u}`;
+      const sub = isCo2
+        ? "Time past the ventilate line in the last 24 h"
+        : metric.who
+          ? "Time above the WHO guideline in the last 24 h"
+          : `Time above the ${metric.categories[0].label.toLowerCase()} range in the last 24 h`;
       extraTiles =
-        (peak24 == null
-          ? pending("Peak — last 24 h")
-          : tile(
-              "Peak — last 24 h",
-              `${fmt(peak24, metric.decimals)}${u}`,
-              `Highest reading · ${this._categoryFor(peak24).label}`
-            )) +
-        (rows24.length
-          ? tile(
-              above,
-              aboveH < 0.1 ? "0 h" : `${fmt(aboveH, 1)} h`,
-              `Time above the ${metric.categories[0].label.toLowerCase()} range in the last 24 h`
-            )
-          : pending(above));
+        peakTile +
+        (rows24.length ? tile(title, aboveH < 0.1 ? "0 h" : `${fmt(aboveH, 1)} h`, sub) : pending(title));
     }
 
-    overlay.innerHTML = `
-      <div class="backdrop"></div>
-      <div class="sheet" role="dialog" aria-label="${name} air quality details">
+    const advice = cat ? ADVICE[metric.key]?.[cat.key] : null;
+
+    body.innerHTML = `
         <button class="close" aria-label="Close">✕</button>
         <div class="sheet-head" style="--cat-color:${cat?.color ?? "#9e9e9e"}">
-          <svg class="mascot big" viewBox="0 0 80 80">${this._mascotSvg(cat?.mood ?? "ok")}</svg>
+          <svg class="mascot big" viewBox="0 0 80 80" aria-hidden="true">${this._mascotSvg(cat?.mood ?? "ok")}</svg>
           <div>
-            <div class="sheet-name">${name}</div>
+            <div class="sheet-name" id="sheet-name">${name}</div>
             <div class="sheet-cat">${cat?.label ?? "Offline"}</div>
             <div class="sheet-pm">${metric.labelHtml} <b>${fmt(value, metric.decimals)}</b> ${metric.unit}</div>
           </div>
         </div>
+        ${advice ? `<div class="advice" style="--cat-color:${cat.color}"><ha-icon icon="mdi:lightbulb-on-outline"></ha-icon><span>${advice}</span></div>` : ""}
         <div class="tiles">
-          ${tile("Last 24 h", avg24 == null ? "…" : `${fmt(avg24, metric.decimals)} ${metric.unit}`.trim(), `average ${metric.short}`)}
-          ${tile("Last 12 h", avg12 == null ? "…" : `${fmt(avg12, metric.decimals)} ${metric.unit}`.trim(), `average ${metric.short}`)}
+          ${tile("Last 24 h", avg24 == null ? "…" : `${fmt(avg24, metric.decimals)}${u}`, `average ${metric.short}`)}
+          ${tile("Last 12 h", avg12 == null ? "…" : `${fmt(avg12, metric.decimals)}${u}`, `average ${metric.short}`)}
           ${extraTiles}
         </div>
         <div class="section">
@@ -697,28 +854,45 @@ class AirQualitySceneCard extends HTMLElement {
         </div>`;
           })
           .join("")}
-        <div class="attribution">${metric.attribution}</div>
-      </div>`;
+        <div class="attribution">${metric.attribution}${advice ? " Suggestions are general guidance, not medical advice." : ""}</div>`;
 
-    overlay.querySelector(".backdrop").addEventListener("click", () => this._closeOverlay());
-    overlay.querySelector(".close").addEventListener("click", () => this._closeOverlay());
+    body.querySelector(".close").addEventListener("click", () => this._closeOverlay());
 
-    this._render24hChart(overlay.querySelector('.chart24[data-reading="__primary"]'), stats, metric);
-    this._renderHeatmap(overlay.querySelector(".heatmap"), stats.hourly);
-    overlay.querySelector(".legend").innerHTML = metric.categories
+    this._render24hChart(body.querySelector('.chart24[data-reading="__primary"]'), stats, metric);
+    this._renderHeatmap(body.querySelector(".heatmap"), stats.hourly, metric);
+    body.querySelector(".legend").innerHTML = metric.categories
       .map((c) => `<span class="lg"><i style="background:${c.color}"></i>${c.label}</span>`)
       .join("");
     for (const k of secKeys) {
       this._render24hChart(
-        overlay.querySelector(`.chart24[data-reading="${k}"]`),
+        body.querySelector(`.chart24[data-reading="${k}"]`),
         this._secStats?.[k] ?? { short: [] },
         this._readingMetric(k)
       );
     }
+    // Live updates re-render the sheet; keep the reader where they were.
+    body.scrollTop = scrollTop;
+    if (fresh) body.querySelector(".close").focus();
+  }
+
+  _hour12() {
+    const f = this._hass?.locale?.time_format;
+    return f === "12" ? true : f === "24" ? false : undefined;
   }
 
   _hourLabel(date) {
-    return date.toLocaleTimeString(this._hass?.locale?.language, { hour: "numeric" });
+    return date.toLocaleTimeString(this._hass?.locale?.language, { hour: "numeric", hour12: this._hour12() });
+  }
+
+  /** "Mar 4 · 14:00–14:30", with the end date only when midnight is crossed.
+   *  From @JeremyRitchie's fork. */
+  _rangeLabel(start, end) {
+    const locale = this._hass?.locale?.language;
+    const date = new Intl.DateTimeFormat(locale, { month: "short", day: "numeric" });
+    const time = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", hour12: this._hour12() });
+    const endLabel =
+      start.toDateString() === end.toDateString() ? time.format(end) : `${date.format(end)} ${time.format(end)}`;
+    return `${date.format(start)} · ${time.format(start)}–${endLabel}`;
   }
 
   _render24hChart(el, stats, metric = this._metric()) {
@@ -726,17 +900,15 @@ class AirQualitySceneCard extends HTMLElement {
     const now = Date.now();
     const bucketMs = 30 * 60e3;
     const src = stats.short?.length ? stats.short : stats.hourly ?? [];
-    const startOf = (r) => (typeof r.start === "number" ? r.start : Date.parse(r.start));
-    const buckets = new Array(48).fill(null).map(() => []);
+    const buckets = Array.from({ length: 48 }, () => []);
     const t0 = now - 48 * bucketMs;
     for (const r of src) {
-      if (r.mean == null) continue;
+      const mean = finite(r.mean);
+      if (mean == null) continue;
       const i = Math.floor((startOf(r) - t0) / bucketMs);
-      if (i >= 0 && i < 48) buckets[i].push(r.mean);
+      if (i >= 0 && i < 48) buckets[i].push(mean);
     }
-    const values = buckets.map((b) =>
-      b.length ? b.reduce((a, v) => a + v, 0) / b.length : null
-    );
+    const values = buckets.map((b) => (b.length ? b.reduce((a, v) => a + v, 0) / b.length : null));
     if (!values.some((v) => v != null)) {
       el.innerHTML = `<div class="empty">No history yet — the chart fills in as Home Assistant records data.</div>`;
       return;
@@ -744,21 +916,23 @@ class AirQualitySceneCard extends HTMLElement {
 
     const W = 520, H = 150, padL = 30, padB = 20, padT = 8;
     const plotW = W - padL - 6, plotH = H - padT - padB;
-    const maxV = Math.max(metric.chartFloor, ...values.filter((v) => v != null)) * 1.15;
+    const maxV = Math.max(metric.chartFloor, ...values.filter((v) => v != null)) * 1.15 || 1;
     const bw = plotW / 48;
     const y = (v) => padT + plotH - (v / maxV) * plotH;
+    const u = metric.unit ? ` ${metric.unit}` : "";
 
     let bars = "", hits = "";
     values.forEach((v, i) => {
       const x = padL + i * bw;
+      let tip = "no data";
       if (v != null) {
         const c = this._catForMetric(metric, v);
         const h = Math.max(2, plotH - (y(v) - padT));
         bars += `<rect x="${(x + 0.75).toFixed(1)}" y="${y(v).toFixed(1)}" width="${(bw - 1.5).toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="${c.color}" stroke="rgba(0,0,0,.14)" stroke-width="0.5"/>`;
+        tip = `${fmt(v, metric.decimals)}${u} · ${c.label}`;
       }
-      const when = new Date(t0 + i * bucketMs);
-      hits += `<rect class="hit" x="${x}" y="0" width="${bw}" height="${H - padB}" fill="transparent"
-        data-tip="${v == null ? "no data" : `${fmt(v, metric.decimals)} ${metric.unit} · ${this._catForMetric(metric, v).label}`.trim()} — ${this._hourLabel(when)}"/>`;
+      const range = this._rangeLabel(new Date(t0 + i * bucketMs), new Date(t0 + (i + 1) * bucketMs));
+      hits += `<rect class="hit" x="${x.toFixed(1)}" y="0" width="${bw.toFixed(1)}" height="${H - padB}" fill="transparent" data-tip="${esc(`${tip}\n${range}`)}"/>`;
     });
 
     const ticks = [0, Math.round(maxV / 2), Math.round(maxV)];
@@ -772,77 +946,107 @@ class AirQualitySceneCard extends HTMLElement {
     let hourTicks = "";
     for (let i = 0; i < 48; i += 8) {
       const when = new Date(t0 + i * bucketMs);
-      hourTicks += `<text x="${padL + i * bw}" y="${H - 6}" class="axis">${this._hourLabel(when)}</text>`;
+      hourTicks += `<text x="${padL + i * bw}" y="${H - 6}" class="axis">${esc(this._hourLabel(when))}</text>`;
     }
 
     el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" class="chart">${grid}${bars}${hourTicks}${hits}</svg>`;
-    this._attachTooltips(el);
   }
 
-  _renderHeatmap(el, hourly) {
-    const metric = this._metric();
-    const startOf = (r) => (typeof r.start === "number" ? r.start : Date.parse(r.start));
+  _renderHeatmap(el, hourly, metric = this._metric()) {
     const byKey = new Map();
     for (const r of hourly) {
-      if (r.mean == null) continue;
+      const mean = finite(r.mean);
+      if (mean == null) continue;
       const d = new Date(startOf(r));
-      byKey.set(`${d.toDateString()}|${d.getHours()}`, r.mean);
+      byKey.set(`${d.toDateString()}|${d.getHours()}`, mean);
     }
     if (!byKey.size) {
       el.innerHTML = `<div class="empty">No hourly statistics yet — this view builds up over the next days.</div>`;
       return;
     }
 
+    const u = metric.unit ? ` ${metric.unit}` : "";
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     let rows = "";
     for (let day = 0; day < 10; day++) {
-      const date = new Date(today.getTime() - day * 24 * 3600e3);
+      const date = new Date(today);
+      date.setDate(today.getDate() - day);
       const label =
         day === 0 ? "Today" : day === 1 ? "Yesterday"
         : date.toLocaleDateString(this._hass?.locale?.language, { weekday: "long" });
       let cells = "";
       for (let h = 0; h < 24; h++) {
+        const start = new Date(date);
+        start.setHours(h);
+        const end = new Date(start);
+        end.setHours(h + 1);
+        const range = this._rangeLabel(start, end);
         const v = byKey.get(`${date.toDateString()}|${h}`);
         if (v == null) {
-          cells += `<i class="cell empty-cell" data-tip="no data — ${label} ${h}:00"></i>`;
+          cells += `<i class="cell empty-cell" data-tip="${esc(`no data\n${range}`)}"></i>`;
         } else {
-          const c = this._categoryFor(v);
-          cells += `<i class="cell" style="background:${c.color}" data-tip="${fmt(v, metric.decimals)} ${metric.unit} · ${c.label} — ${label} ${h}:00"></i>`;
+          const c = this._catForMetric(metric, v);
+          cells += `<i class="cell" style="background:${c.color}" data-tip="${esc(`${fmt(v, metric.decimals)}${u} · ${c.label}\n${range}`)}"></i>`;
         }
       }
-      rows += `<div class="hm-row">${cells}<span class="hm-label">${label}</span></div>`;
+      rows += `<div class="hm-row">${cells}<span class="hm-label">${esc(label)}</span></div>`;
     }
     let hours = "";
     for (let h = 0; h < 24; h += 6) hours += `<span style="grid-column:${h + 1}">${String(h).padStart(2, "0")}</span>`;
     el.innerHTML = `<div class="hm-hours">${hours}</div>${rows}`;
-    this._attachTooltips(el);
   }
 
-  _attachTooltips(scope) {
-    const tooltip = this.shadowRoot.querySelector(".tooltip");
-    scope.querySelectorAll("[data-tip]").forEach((node) => {
-      node.addEventListener("mouseenter", () => {
-        tooltip.textContent = node.dataset.tip;
-        tooltip.hidden = false;
-      });
-      node.addEventListener("mousemove", (ev) => {
-        tooltip.style.left = `${Math.min(ev.clientX + 12, window.innerWidth - 180)}px`;
-        tooltip.style.top = `${ev.clientY + 14}px`;
-      });
-      node.addEventListener("mouseleave", () => (tooltip.hidden = true));
+  /** One set of delegated listeners for every chart and heatmap cell, wired
+   *  once. Mouse: hover. Touch: tap a bar or cell to show, tap elsewhere or
+   *  scroll to hide. */
+  _wireTooltips(dialog) {
+    const tooltip = dialog.querySelector(".tooltip");
+    const body = dialog.querySelector(".sheet-body");
+    const target = (ev) => ev.target?.closest?.("[data-tip]");
+    const place = (ev) => {
+      const { width, height } = tooltip.getBoundingClientRect();
+      tooltip.style.left = `${Math.max(8, Math.min(ev.clientX + 12, window.innerWidth - width - 8))}px`;
+      const below = ev.clientY + 14;
+      tooltip.style.top = `${Math.max(8, below + height > window.innerHeight - 8 ? ev.clientY - height - 12 : below)}px`;
+    };
+    const show = (node, ev) => {
+      tooltip.textContent = node.dataset.tip;
+      tooltip.hidden = false;
+      place(ev);
+    };
+    const hide = () => (tooltip.hidden = true);
+    body.addEventListener("pointerover", (ev) => {
+      if (ev.pointerType === "touch") return;
+      const node = target(ev);
+      if (node) show(node, ev);
     });
+    body.addEventListener("pointermove", (ev) => {
+      if (ev.pointerType !== "touch" && !tooltip.hidden) place(ev);
+    });
+    body.addEventListener("pointerout", (ev) => {
+      if (ev.pointerType === "touch") return;
+      const node = target(ev);
+      if (node && !node.contains(ev.relatedTarget)) hide();
+    });
+    body.addEventListener("pointerdown", (ev) => {
+      if (ev.pointerType !== "touch") return;
+      const node = target(ev);
+      node ? show(node, ev) : hide();
+    });
+    body.addEventListener("scroll", hide, { passive: true });
   }
 
   /* ------------------------------------------------------------------ */
 
   static styles = `
-    :host { display: block; }
-    ha-card { overflow: hidden; }
+    :host { display: block; height: 100%; }
+    ha-card { overflow: hidden; height: 100%; }
     .scene {
-      position: relative; height: 190px; cursor: pointer; outline: none;
+      position: relative; height: 100%; min-height: 184px; outline: none;
       display: flex; flex-direction: column; justify-content: space-between;
     }
+    .scene[data-interactive="true"] { cursor: pointer; }
     .scene:focus-visible { box-shadow: inset 0 0 0 2px var(--primary-color); }
     .sky { position: absolute; inset: 0;
       background: linear-gradient(var(--cat-sky-top, #dcf3dd), var(--cat-sky-bottom, #f2faf0)); }
@@ -863,8 +1067,9 @@ class AirQualitySceneCard extends HTMLElement {
     .trunk { fill: #7a5b41; }
     .leaves { fill: var(--cat-ground, #2e7d32); filter: brightness(.72); }
     .tree { transform-box: fill-box; transform-origin: bottom center; }
-    .head { position: relative; display: flex; justify-content: space-between; padding: 14px 16px 0; }
-    .name { font-size: 1.05rem; font-weight: 600; color: rgba(0,0,0,.75); }
+    .head { position: relative; display: flex; justify-content: space-between; gap: 8px; padding: 14px 16px 0; }
+    .titles { min-width: 0; }
+    .name { font-size: 1.05rem; font-weight: 600; color: rgba(0,0,0,.75); overflow-wrap: anywhere; }
     .category { font-size: 1.5rem; font-weight: 700; color: rgba(0,0,0,.85); line-height: 1.2; max-width: 70%; }
     .mascot-badge {
       width: 64px; height: 64px; border-radius: 50%; flex: none;
@@ -879,37 +1084,61 @@ class AirQualitySceneCard extends HTMLElement {
     .mascot .mouth, .mascot .brow { stroke: #37474f; stroke-width: 2.4; fill: none; stroke-linecap: round; }
     .mascot .blush { fill: #f8bbd0; }
     .strip {
-      position: relative; display: flex; justify-content: space-between; align-items: center;
+      position: relative; display: flex; justify-content: space-between; align-items: center; gap: 8px;
       padding: 8px 16px; background: var(--cat-color, #43a047); color: #fff;
     }
     .scene[data-category="moderate"] .strip { color: rgba(0,0,0,.8); }
     .scene[data-category="offline"] .strip { background: #9e9e9e; }
+    .pm { white-space: nowrap; }
     .pm-value { font-size: 1.25rem; }
     .chips { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px 10px; font-size: .9rem; }
     .chip { display: inline-flex; align-items: center; gap: 2px; }
     .chip ha-icon { --mdc-icon-size: 16px; }
 
-    /* Expanded sheet */
-    .overlay { position: fixed; inset: 0; z-index: 999; }
-    .backdrop { position: absolute; inset: 0; background: rgba(0,0,0,.45); }
-    .sheet {
-      position: absolute; top: 24px; left: 50%; transform: translateX(-50%);
-      max-height: calc(100% - 48px);
-      width: min(620px, calc(100vw - 24px));
+    /* Square layout (idea from @djrm05's fork): mascot, name and category
+       stacked over the reading; chips stay in the detail view. */
+    ha-card[data-view="square"] .scene { aspect-ratio: 1; min-height: 150px; }
+    ha-card[data-view="square"] .hills { bottom: 30px; height: 60px; }
+    ha-card[data-view="square"] .head {
+      flex-direction: column; align-items: center; text-align: center; gap: 4px; padding: 12px 10px 0;
+    }
+    ha-card[data-view="square"] .mascot-badge { order: -1; width: 56px; height: 56px; }
+    ha-card[data-view="square"] .mascot { width: 44px; height: 44px; }
+    ha-card[data-view="square"] .name { font-size: .9rem; }
+    ha-card[data-view="square"] .category { font-size: 1.05rem; max-width: 100%; }
+    ha-card[data-view="square"] .strip { justify-content: center; padding: 6px 10px; }
+    ha-card[data-view="square"] .chips { display: none; }
+
+    /* Expanded sheet: a native modal <dialog> in the top layer. */
+    dialog.sheet {
+      border: none; padding: 0; border-radius: 16px; overflow: hidden;
+      width: min(620px, calc(100vw - 24px)); max-width: none;
+      max-height: calc(100dvh - 48px);
       background: var(--card-background-color, #fff); color: var(--primary-text-color, #212121);
-      border-radius: 16px; overflow-y: auto; padding: 20px; box-sizing: border-box;
       box-shadow: 0 8px 40px rgba(0,0,0,.4);
+    }
+    dialog.sheet::backdrop { background: rgba(0,0,0,.45); }
+    .sheet-body {
+      position: relative; overflow-y: auto; overscroll-behavior: contain;
+      max-height: calc(100dvh - 48px); padding: 20px; box-sizing: border-box;
     }
     .close {
       position: absolute; top: 12px; right: 12px; border: none; cursor: pointer;
       width: 34px; height: 34px; border-radius: 50%; font-size: 15px;
       background: var(--secondary-background-color, #eee); color: var(--primary-text-color, #212121);
     }
-    .sheet-head { display: flex; gap: 16px; align-items: center; margin-bottom: 16px; }
+    .close:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
+    .sheet-head { display: flex; gap: 16px; align-items: center; margin-bottom: 16px; padding-right: 40px; }
     .mascot.big { width: 72px; height: 72px; flex: none; }
-    .sheet-name { font-weight: 600; }
+    .sheet-name { font-weight: 600; overflow-wrap: anywhere; }
     .sheet-cat { font-size: 1.6rem; font-weight: 700; color: var(--cat-color); }
     .sheet-pm b { font-size: 1.15rem; }
+    .advice {
+      display: flex; gap: 10px; align-items: flex-start; margin: 0 0 14px; padding: 10px 12px;
+      border-radius: 12px; border-left: 4px solid var(--cat-color);
+      background: var(--secondary-background-color, #f5f5f5); font-size: .88rem; line-height: 1.35;
+    }
+    .advice ha-icon { --mdc-icon-size: 18px; color: var(--cat-color); flex: none; }
     .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
     .tile { background: var(--secondary-background-color, #f5f5f5); border-radius: 12px; padding: 12px; }
     .tile-title { font-size: .8rem; color: var(--secondary-text-color, #666); }
@@ -920,7 +1149,7 @@ class AirQualitySceneCard extends HTMLElement {
     .subhead { font-size: 1.05rem; margin: 26px 0 0; padding-top: 18px;
       border-top: 1px solid var(--divider-color, #e0e0e0); }
     .section .unit { font-weight: 400; font-size: .75rem; color: var(--secondary-text-color, #666); }
-    .chart { width: 100%; height: auto; }
+    .chart { width: 100%; height: auto; touch-action: pan-y; }
     .grid { stroke: var(--divider-color, #e0e0e0); stroke-width: 1; }
     .axis { font-size: 9px; fill: var(--secondary-text-color, #666); }
     .empty { font-size: .85rem; color: var(--secondary-text-color, #666); padding: 12px 0; }
@@ -938,10 +1167,11 @@ class AirQualitySceneCard extends HTMLElement {
     .attribution { margin-top: 18px; font-size: .72rem; color: var(--secondary-text-color, #666); }
     .attribution a { color: inherit; }
     .tooltip {
-      position: fixed; z-index: 1000; pointer-events: none; max-width: 170px;
-      background: rgba(33,33,33,.94); color: #fff; font-size: .74rem;
+      position: fixed; z-index: 1; pointer-events: none; max-width: 220px; white-space: pre-line;
+      background: rgba(33,33,33,.94); color: #fff; font-size: .74rem; line-height: 1.35;
       padding: 5px 8px; border-radius: 6px;
     }
+    .tooltip[hidden] { display: none; }
     @media (prefers-reduced-motion: reduce) {
       .cloud, .tree, .mascot-badge { animation: none; }
     }
@@ -953,6 +1183,8 @@ class AirQualitySceneCard extends HTMLElement {
 /* ---------------------------------------------------------------------- */
 
 class AirQualitySceneCardEditor extends HTMLElement {
+  static cardType = "custom:air-quality-scene-card";
+
   setConfig(config) {
     this._config = config;
     this._render();
@@ -963,18 +1195,22 @@ class AirQualitySceneCardEditor extends HTMLElement {
     if (this._form) this._form.hass = hass;
   }
 
-  async _render() {
-    if (!this._form) {
+  /** Create the form exactly once, even if setConfig fires again while the
+   *  helpers are still loading. */
+  _init() {
+    this._ready ??= (async () => {
       // Make sure ha-form and its selectors are registered.
       const helpers = await window.loadCardHelpers?.();
-      await helpers?.createCardElement({ type: "entities", entities: [] })
-        ?.constructor?.getConfigElement?.();
-      this._form = document.createElement("ha-form");
-      this._form.computeLabel = (s) => {
+      await helpers?.createCardElement({ type: "entities", entities: [] })?.constructor?.getConfigElement?.();
+      const form = document.createElement("ha-form");
+      form.computeLabel = (s) => {
         const fixed = {
           metric: "Primary reading",
           entity: "Sensor",
           name: "Name (optional)",
+          view: "Layout",
+          standard: "Particle scale",
+          tap_mode: "On tap",
           chips_mode: "Secondary chips",
           chips_items: "Readings to show",
         };
@@ -982,75 +1218,107 @@ class AirQualitySceneCardEditor extends HTMLElement {
         if (READING_LABELS[s.name]) return `${READING_LABELS[s.name]} sensor (auto-detected)`;
         return s.name;
       };
-      this._form.addEventListener("value-changed", (ev) => {
+      form.addEventListener("value-changed", (ev) => {
         const config = this._configFromForm(ev.detail.value);
-        this.dispatchEvent(
-          new CustomEvent("config-changed", { detail: { config }, bubbles: true, composed: true })
-        );
+        this.dispatchEvent(new CustomEvent("config-changed", { detail: { config }, bubbles: true, composed: true }));
       });
-      this.appendChild(this._form);
-    }
+      this.appendChild(form);
+      this._form = form;
+    })();
+    return this._ready;
+  }
+
+  async _render() {
+    await this._init();
     const cfg = this._config ?? {};
-    const metric = cfg.metric ?? "pm25";
+    const metric = cfg.metric ?? "auto";
+    // The headline reading as the card will actually show it.
+    const effective = cfg.metric ?? detectMetricKey(this._hass, cfg.entity);
     // VOC/NOx indices carry no device_class, so the entity picker can't filter
-    // by one — offer any sensor for those.
+    // by one — offer any sensor for those (and for auto-detect).
     const entityDc = { pm25: "pm25", co2: "carbon_dioxide", pm10: "pm10" }[metric];
 
     // Chips: an array in config means "custom"; otherwise it's the string mode.
     // Never offer the headline reading as a chip — it's already the big number.
     const rawChips = cfg.chips ?? "auto";
     const mode = Array.isArray(rawChips) ? "custom" : rawChips;
-    const allItems = CHIP_ORDER.filter((k) => k !== metric);
-    const items = (Array.isArray(rawChips) ? rawChips : allItems).filter((k) => k !== metric);
+    const allItems = CHIP_ORDER.filter((k) => k !== effective);
+    const items = (Array.isArray(rawChips) ? rawChips : allItems.filter((k) => !READINGS[k].noAuto)).filter(
+      (k) => k !== effective
+    );
+    const tap = cfg.tap_action?.action;
 
     this._form.hass = this._hass;
     this._form.data = {
       metric,
       entity: cfg.entity,
       name: cfg.name,
+      view: cfg.view ?? "scene",
+      standard: cfg.standard ?? "epa",
+      tap_mode: tap === "none" || tap === "more-info" ? tap : "details",
       chips_mode: mode,
       chips_items: items,
       ...Object.fromEntries(Object.keys(READINGS).map((k) => [k, cfg[k]]).filter(([, v]) => v != null)),
     };
 
+    const select = (options) => ({ select: { mode: "dropdown", options } });
     const schema = [
       {
         name: "metric",
-        selector: {
-          select: {
-            mode: "dropdown",
-            options: [
-              { value: "pm25", label: "PM2.5 — US EPA categories" },
-              { value: "co2", label: "CO₂ — ventilation categories" },
-              { value: "pm10", label: "PM10 — US EPA categories" },
-              { value: "voc", label: "VOC index — Sensirion scale" },
-              { value: "nox", label: "NOx index — Sensirion scale" },
-            ],
-          },
-        },
+        selector: select([
+          { value: "auto", label: "Auto-detect from the sensor" },
+          { value: "pm25", label: "PM2.5 — US EPA categories" },
+          { value: "co2", label: "CO₂ — ventilation categories" },
+          { value: "pm10", label: "PM10 — US EPA categories" },
+          { value: "voc", label: "VOC index — Sensirion scale" },
+          { value: "nox", label: "NOx index — Sensirion scale" },
+        ]),
       },
       {
         name: "entity",
         required: true,
-        selector: {
-          entity: entityDc ? { domain: "sensor", device_class: entityDc } : { domain: "sensor" },
-        },
+        selector: { entity: entityDc ? { domain: "sensor", device_class: entityDc } : { domain: "sensor" } },
       },
       { name: "name", selector: { text: {} } },
       {
-        name: "chips_mode",
-        selector: {
-          select: {
-            mode: "dropdown",
-            options: [
-              { value: "auto", label: "All readings on the device" },
-              { value: "minimal", label: "Minimal — temperature, humidity & one pollutant" },
-              { value: "custom", label: "Customise — pick readings & assign sensors" },
-            ],
+        type: "grid",
+        name: "",
+        schema: [
+          {
+            name: "view",
+            selector: select([
+              { value: "scene", label: "Scene" },
+              { value: "square", label: "Square" },
+            ]),
           },
-        },
+          {
+            name: "tap_mode",
+            selector: select([
+              { value: "details", label: "Open details" },
+              { value: "more-info", label: "Open more-info" },
+              { value: "none", label: "Nothing" },
+            ]),
+          },
+        ],
       },
     ];
+    if (effective === "pm25" || effective === "pm10") {
+      schema.push({
+        name: "standard",
+        selector: select([
+          { value: "epa", label: "US EPA AQI categories" },
+          { value: "who", label: "WHO 2021 guideline & interim targets" },
+        ]),
+      });
+    }
+    schema.push({
+      name: "chips_mode",
+      selector: select([
+        { value: "auto", label: "All readings on the device" },
+        { value: "minimal", label: "Minimal — temperature, humidity & one pollutant" },
+        { value: "custom", label: "Customise — pick readings & assign sensors" },
+      ]),
+    });
 
     if (mode === "custom") {
       // Tick which readings to show…
@@ -1067,9 +1335,10 @@ class AirQualitySceneCardEditor extends HTMLElement {
       // …then assign a sensor to each ticked one (blank = auto-detect from the device).
       for (const k of items) {
         const dc = READINGS[k]?.dc;
+        const one = Array.isArray(dc) ? null : dc;
         schema.push({
           name: k,
-          selector: { entity: dc ? { domain: "sensor", device_class: dc } : { domain: "sensor" } },
+          selector: { entity: one ? { domain: "sensor", device_class: one } : { domain: "sensor" } },
         });
       }
     }
@@ -1077,54 +1346,125 @@ class AirQualitySceneCardEditor extends HTMLElement {
     this._form.schema = schema;
   }
 
-  /** Translate the editor form's values (which use synthetic chips_mode /
-   *  chips_items fields) back into a real card config. */
+  /** Translate the editor form's values (which use synthetic fields) back into
+   *  a card config. Starts from the existing config so YAML-only keys
+   *  (grid_options, visibility, card_mod, …) and the card type survive. */
   _configFromForm(v) {
-    const config = { type: "custom:air-quality-scene-card", metric: v.metric, entity: v.entity };
-    if (v.name) config.name = v.name;
+    const config = { ...this._config, type: this._config?.type ?? this.constructor.cardType };
+    const set = (key, value, fallback) => {
+      if (value == null || value === "" || value === fallback) delete config[key];
+      else config[key] = value;
+    };
+    set("metric", v.metric, "auto");
+    config.entity = v.entity;
+    set("name", v.name);
+    set("view", v.view, "scene");
+    set("standard", v.standard, "epa");
+    if (v.tap_mode === "none" || v.tap_mode === "more-info") config.tap_action = { action: v.tap_mode };
+    else if (v.tap_mode === "details") delete config.tap_action;
 
+    const effective = v.metric && v.metric !== "auto" ? v.metric : detectMetricKey(this._hass, v.entity);
+    if (effective !== "pm25" && effective !== "pm10") delete config.standard;
     if (v.chips_mode === "custom") {
-      const list = Array.isArray(v.chips_items)
-        ? v.chips_items
-        : CHIP_ORDER.filter((k) => k !== v.metric);
-      config.chips = list.filter((k) => k !== v.metric);
+      const list = Array.isArray(v.chips_items) ? v.chips_items : CHIP_ORDER.filter((k) => k !== effective);
+      config.chips = list.filter((k) => k !== effective);
     } else if (v.chips_mode === "minimal") {
       config.chips = "minimal";
     } else {
-      config.chips = "auto";
+      delete config.chips;
     }
 
-    // Per-reading entity overrides (only those the form currently carries).
-    for (const k of Object.keys(READINGS)) {
-      if (v[k]) config[k] = v[k];
-    }
+    // Per-reading entity overrides.
+    for (const k of Object.keys(READINGS)) set(k, v[k]);
     return config;
   }
 }
 
-// Evaluated twice when loaded both via `frontend: extra_module_url:` and as a
-// HACS Lovelace resource (the ?hacstag= query string makes it a distinct
-// module). Re-defining a tag throws, so guard every registration.
-if (!customElements.get("air-quality-scene-card")) {
-  customElements.define("air-quality-scene-card", AirQualitySceneCard);
-}
-if (!customElements.get("air-quality-scene-card-editor")) {
-  customElements.define("air-quality-scene-card-editor", AirQualitySceneCardEditor);
+/* -------------------------------------------------------------------------- */
+/* Registration                                                               */
+/*                                                                            */
+/* Deferred until Home Assistant's app element exists. When this file is      */
+/* loaded early (frontend extra_module_url, or bundled by the AirGradient     */
+/* Public Location integration via add_extra_js_url) it can run before HA     */
+/* installs its scoped custom-element registry; defining at that point puts   */
+/* the class in the native registry, which Lovelace never consults, and the   */
+/* card shows "Custom element doesn't exist". As a normal dashboard resource  */
+/* <home-assistant> already exists and this runs immediately.                 */
+/*                                                                            */
+/* The same file ships in two places, and each copy owns its own tags:        */
+/*   - this repo (HACS): air-quality-scene-card                               */
+/*   - keranm/airgradient-public, which bundles a copy made by its            */
+/*     script/sync_card.py with BUNDLED flipped to true: airgradient-map-card */
+/* A tag can only be defined once per page, and the bundled copy always loads */
+/* first. If both copies claimed the same tag, an integration that lagged     */
+/* behind would silently replace a newer card installed from HACS.            */
+/* -------------------------------------------------------------------------- */
+
+const BUNDLED = false;
+
+const define = (tag, cls) => {
+  // Evaluated twice when loaded from two URLs (HACS resource ?hacstag= plus
+  // extra_module_url). Re-defining a tag throws, so guard every registration.
+  if (!customElements.get(tag)) customElements.define(tag, cls);
+};
+
+/** The integration's tag. Same card; prefers the integration's own sensors in
+ *  the card picker, and keeps its own editor tag so it never depends on the
+ *  standalone card being installed. */
+class AirGradientMapCard extends AirQualitySceneCard {
+  static getStubConfig(hass) {
+    const entity = Object.keys(hass?.states ?? {}).find(
+      (id) =>
+        hass.entities?.[id]?.platform === "airgradient_public" &&
+        hass.states[id]?.attributes?.device_class === "pm25"
+    );
+    return entity ? { entity } : super.getStubConfig(hass);
+  }
+
+  static async getConfigElement() {
+    return document.createElement("airgradient-map-card-editor");
+  }
 }
 
-window.customCards = window.customCards || [];
-if (!window.customCards.some((c) => c.type === "air-quality-scene-card")) {
-  window.customCards.push({
-    type: "air-quality-scene-card",
-    name: "Air Quality Scene Card",
-    description:
-      "Animated air-quality card for PM2.5, CO₂, PM10, VOC or NOx, with auto-discovered chips and tap-to-expand charts and history.",
-    preview: true,
-    documentationURL: "https://github.com/keranm/air-quality-scene-card",
-  });
-  console.info(
-    `%c AIR-QUALITY-SCENE-CARD %c v${CARD_VERSION} `,
-    "color:#fff;background:#43a047;font-weight:700;border-radius:3px 0 0 3px",
-    "color:#43a047;background:#dcf3dd;border-radius:0 3px 3px 0"
-  );
+class AirGradientMapCardEditor extends AirQualitySceneCardEditor {
+  static cardType = "custom:airgradient-map-card";
+}
+
+const register = () => {
+  const [tag, card, editor, name, docs] = BUNDLED
+    ? ["airgradient-map-card", AirGradientMapCard, AirGradientMapCardEditor, "AirGradient Map Card",
+       "https://github.com/keranm/airgradient-public"]
+    : ["air-quality-scene-card", AirQualitySceneCard, AirQualitySceneCardEditor, "Air Quality Scene Card",
+       "https://github.com/keranm/air-quality-scene-card"];
+  define(tag, card);
+  define(`${tag}-editor`, editor);
+
+  window.customCards = window.customCards || [];
+  if (!window.customCards.some((c) => c.type === tag)) {
+    window.customCards.push({
+      type: tag,
+      name,
+      description:
+        "Animated air-quality card for PM2.5, CO₂, PM10, VOC or NOx, with auto-discovered chips and tap-to-expand charts and history.",
+      preview: true,
+      documentationURL: docs,
+    });
+    console.info(
+      `%c ${tag.toUpperCase()} %c v${CARD_VERSION} `,
+      "color:#fff;background:#43a047;font-weight:700;border-radius:3px 0 0 3px",
+      "color:#43a047;background:#dcf3dd;border-radius:0 3px 3px 0"
+    );
+  }
+};
+
+if (customElements.get("home-assistant") || customElements.get("hc-main")) {
+  register();
+} else {
+  // hc-main is the Cast receiver's app element. The timeout is a last resort
+  // for any other host page.
+  Promise.race([
+    customElements.whenDefined("home-assistant"),
+    customElements.whenDefined("hc-main"),
+    new Promise((resolve) => setTimeout(resolve, 5000)),
+  ]).then(register);
 }

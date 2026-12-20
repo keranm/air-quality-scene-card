@@ -24,17 +24,23 @@ before you read a number.
 | **Unhealthy** | **Very Unhealthy** | **Hazardous** |
 
 This is the standalone-card sibling of
-[airgradient-public](https://github.com/keranm/airgradient-public), which bundles the same UI
-with an integration for public AirGradient map locations. This card has **no integration and
-no API** — it reads whatever sensor entities you already have.
+[airgradient-public](https://github.com/keranm/airgradient-public), an integration for public
+AirGradient map locations. That integration bundles an exact copy of this card, registered as
+`custom:airgradient-map-card`, so the two never fight over a tag. This card has **no
+integration and no API**: it reads whatever sensor entities you already have.
 
 ## Features
 
 - **Compact view**: an animated scene — drifting clouds, a bobbing mascot whose face and
   colour follow the air-quality category — with the current reading and secondary chips
   (temperature, humidity, and every sibling pollutant — CO₂, PM1/2.5/10, PM0.3 count, VOC,
-  NOx) auto-discovered from the same device. The `chips` option chooses between showing all
-  of them or a minimal set.
+  NOx, TVOC, formaldehyde, CO) auto-discovered from the same device. The `chips` option
+  chooses between showing all of them or a minimal set.
+- **Two layouts**: the wide `scene`, or a `square` tile for Sections-view grids.
+- **WHO scale**: `standard: who` swaps the PM2.5 / PM10 bands for the WHO 2021 guideline and
+  interim targets.
+- **Practical guidance** in the detail sheet for the current category: open a window, run a
+  purifier, and so on.
 - **Tap to expand** into a detail sheet with a colour-coded **24-hour chart**, **12 h / 24 h
   averages**, metric-specific insight tiles, and a **10-days-by-hour heatmap** for the primary
   reading — then, stacked below, a **24-hour chart for every other reading** the sensor
@@ -130,10 +136,13 @@ and NOx indices, from its entity_id.
 | `entity` | ✅ | The sensor to display (PM2.5, CO₂, PM10, VOC index or NOx index). |
 | `metric` | – | `pm25`, `co2`, `pm10`, `voc` or `nox`. Default: inferred from the entity. |
 | `name` | – | Override the title (defaults to the device name). |
+| `view` | – | `scene` (default) or `square`. The square layout hides the chips; they stay in the detail sheet. |
+| `standard` | – | `epa` (default) or `who`. PM2.5 and PM10 only. WHO levels are 24-hour means, so treat a live reading above them as a cue, not an exceedance. |
+| `tap_action` | – | `{action: details}` (default, the detail sheet), `{action: more-info}`, or `{action: none}`. |
 | `chips` | – | `auto` (default — every discovered reading except the headline), `minimal` (temperature, humidity and one pollutant), or an explicit list of reading keys, e.g. `[temperature, humidity, pm25, voc]`. In the visual editor this is **All readings** / **Minimal** / **Customise** — Customise shows a tick-list of every reading plus a sensor picker for each ticked one. |
 | `temperature` | – | Explicit temperature entity (otherwise auto-detected). |
 | `humidity` | – | Explicit humidity entity (otherwise auto-detected). |
-| `co2` / `pm25` / `pm1` / `pm10` / `pm03` / `voc` / `nox` | – | Explicit entity for any secondary chip (otherwise auto-detected). |
+| `co2` / `pm25` / `pm1` / `pm10` / `pm03` / `voc` / `nox` / `tvoc` / `hcho` / `co` / `battery` | – | Explicit entity for any secondary chip (otherwise auto-detected; `battery` only shows when listed in `chips`). |
 
 ## How the history charts work
 
@@ -174,3 +183,22 @@ state** — the card recolours instantly (the integration's next poll restores t
   baseline for the room; the NOx Index sits at **1** in clean air and rises only during
   nitrogen-oxide events (cooking, combustion, traffic). Because they self-reference, treat
   them as *"more/less than usual here"* rather than absolute health thresholds.
+
+## Development
+
+The card is one file, `dist/air-quality-scene-card.js`, with no build step. Tests use Node's
+built-in runner and need no install:
+
+```sh
+node --test test/
+```
+
+The integration's bundled copy is generated from a tagged release of this file by
+`script/sync_card.py` in airgradient-public. Fix things here, release, then sync.
+
+## Credits
+
+The square layout, the WHO scale, the extra gas readings and a config-change repaint fix come
+from [@djrm05](https://github.com/djrm05)'s fork. Per-bar time ranges in tooltips,
+edge-aware tooltip placement and the guidance idea come from
+[@JeremyRitchie](https://github.com/JeremyRitchie)'s air-quality-guidance-card. Thank you both.
