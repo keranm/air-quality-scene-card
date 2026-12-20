@@ -31,5 +31,5 @@ jobs:
         with:
           node-version: "24"
       - run: node --check dist/air-quality-scene-card.js
-      - run: node --test test/
+      - run: node --test test/*.test.mjs
       - run: python3 -c "import json; json.load(open('hacs.json'))"

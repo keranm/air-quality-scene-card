@@ -190,7 +190,7 @@ The card is one file, `dist/air-quality-scene-card.js`, with no build step. Test
 built-in runner and need no install:
 
 ```sh
-node --test test/
+node --test test/*.test.mjs
 ```
 
 The integration's bundled copy is generated from a tagged release of this file by
